@@ -734,8 +734,11 @@ fetch user.events, from: ${tf.from}, to: ${tf.to}${onlySession(session)}${scopeA
 // is the platform's own answer ("javascript" | "ios" | "android"); a session
 // belongs to exactly one, so carrying it splits nothing that belonged together.
 | summarize path = collectArray(v), plat = takeAny(dt.rum.agent.type),
+    // still inside the platform's 30-minute idle rule (SESSION_IDLE_MIN):
+    // its journey may yet grow, so a short one is not yet a lost one
+    open = ${LIVE_SESSION},
     by: { appId = dt.rum.application.id, session = dt.rum.session.id }
-| summarize sessions = count(), by: { appId, plat, journey = path }
+| summarize sessions = count(), live = countIf(open), by: { appId, plat, journey = path }
 // 1000, not 200: the budget is shared by every application, and at 200 the
 // audit measured 866 vmware + 28 Astroshop sessions with full journeys
 // falling off the end — then being counted as "No page telemetry"
@@ -1293,6 +1296,34 @@ export const USER_HIT = `((characteristics.classifier == "error"
     and (error.type == "crash" or error.type == "anr") and ${MOBILE})
   or (characteristics.classifier == "user_action"
     and ${ACT_ERR_ANY}))`;
+/* THE EVENTS A SESSION VERDICT READS (0.17.54). Every per-session scan
+   below — the board's cube, its series, the route portrait — reduces a
+   session to facts drawn from six event classes: navigation, view_summary,
+   page_summary, user_action, user_interaction and error. Requests, "other"
+   and the rest carry none of those facts, and they are most of the bytes:
+   measured on the dev tenant, one application's hour read 592 MB in full
+   and 179 MB through this filter, and a classifier filter is the one filter
+   on user.events that cuts what Grail reads (an application or session
+   filter cuts rows, not bytes). Compared on a fixed hour of two
+   applications, every column came back identical — with one session whose
+   "other" event said robot while the platform's own session record says
+   real_user, which the filter now reads as the platform does. What leaves
+   is the platform's "zombie" session (requests only, no navigation, no
+   interaction), which user.sessions never records either. user_interaction
+   stays because a session still on its last screen has not emitted that
+   screen's view_summary yet: without it, a live conversion was missed. */
+export const SESSION_EVENTS = `| filter in(characteristics.classifier, {"navigation", "view_summary",
+    "page_summary", "user_action", "user_interaction", "error"})`;
+/* A SESSION STILL OPEN IS NOT A SESSION THAT LEFT (0.17.54). The platform
+   closes a session after 30 minutes without activity and only then writes
+   its user.sessions record; until then the person may still finish. Measured
+   on the dev tenant, 436 of 916 sessions of a live hour had acted inside the
+   last 30 minutes. They stay in every count and in the conversion rate —
+   dropping them would drop the newest half of the window — but a session
+   that is still open and has not converted is "still in session", never
+   "cut short" or "left unconverted". */
+export const SESSION_IDLE_MIN = 30;
+const LIVE_SESSION = `max(start_time) >= now() - ${SESSION_IDLE_MIN}m`;
 /** A crash or freeze of the app — USER_HIT's second arm on its own. */
 const CRASH = `(characteristics.classifier == "error"
     and (error.type == "crash" or error.type == "anr") and ${MOBILE})`;
@@ -1380,6 +1411,7 @@ const bizSessionLeg = (tf: Timeframe, from: string, to: string, defs?: OutcomeDe
     : outcomeDqlByApp("_vn", "dt.rum.application.id", defs);
   return `
 fetch user.events, from: ${from}, to: ${to}${appFilter}
+${SESSION_EVENTS}
 | fieldsAdd _vn = lower(coalesce(view.name, view.detected_name, ""))
 | fieldsAdd _done = if(${done}, 1, else: 0)
 | fieldsAdd _isErr = characteristics.classifier == "error"
@@ -1523,6 +1555,7 @@ export const qBizSeries = (
     ? `\n| filter dt.rum.application.id == "${rumAppId.replace(/["\\]/g, "")}"` : "";
   const agg = metric === "sessions" ? "sessions = count()" : "conversions = sum(reached)";
   return `fetch user.events, from: ${win.from}, to: ${win.to}${appFilter}
+${SESSION_EVENTS}
 | fieldsAdd _vn = lower(coalesce(view.name, view.detected_name, ""))
 | fieldsAdd _done = if(${rumAppId ? outcomeDqlForApp("_vn", rumAppId, defs) : outcomeDqlByApp("_vn", "dt.rum.application.id", defs)}, 1, else: 0)
 | summarize reached = max(_done), t = takeMin(start_time), by: { sid = dt.rum.session.id }
@@ -1546,6 +1579,7 @@ export const qCohortSessions = (tf: Timeframe, rumAppId: string, defs?: OutcomeD
   return `
 fetch user.events, from: ${tf.from}, to: ${tf.to}
 | filter dt.rum.application.id == "${app}"${sessionSample(rate)}
+${SESSION_EVENTS}
 | fieldsAdd _vn = lower(coalesce(view.name, view.detected_name, ""))
 | fieldsAdd _done = if(${DONE}, 1, else: 0)
 /* NO SORT. A sort of every event in the window ran here so that takeFirst
@@ -1582,8 +1616,10 @@ fetch user.events, from: ${tf.from}, to: ${tf.to}
        * and takeAny flips the customer count between runs */
       isReal = min(if(coalesce(dt.rum.user_type, "") != "robot"
         and coalesce(dt.rum.user_type, "") != "synthetic", 1, else: 0)),
+      // acted inside the platform's 30-minute idle rule: may still convert
+      live = if(${LIVE_SESSION}, 1, else: 0),
     by: { sid = dt.rum.session.id }
-| fields sid, reached, errs, waited, crash, views, dur, isReal,
+| fields sid, reached, errs, waited, crash, views, dur, isReal, live,
     measured, ttfbMs, lcpMs, fcpMs,
     ${INFO_DIMS.filter((d) => d.expr).map((d) => d.id).join(", ")}
 | limit 10000`;

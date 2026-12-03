@@ -11,15 +11,23 @@ import { useEffect, useState } from "react";
 import { useMemoGen } from "../utils/memo";
 import { num, qFriction, qSequences, qTransitions, qViews, runDql,
   runSized, type Timeframe } from "../utils/dql";
+import { OPTIONAL_SCAN_BUDGET_GIB } from "../utils/cost";
+
+/** The paths' share of the Journeys budget: they are the read whose
+ *  wholeness matters (a sliced path is a fragment of a session). */
+const JOURNEY_PATHS_BUDGET_GIB = 15;
 import { mergeJourneys, type FrictionRow, type SeqRow, type TransitionRow,
   type ViewRow } from "./useChainData";
 
 export interface JourneysData {
   views: ViewRow[]; sequences: SeqRow[];
   transitions: TransitionRow[]; friction: FrictionRow[];
-  /** Minutes of the window actually read when it was sliced to the scan
-   *  budget (counts are then scaled to the whole window); absent = all. */
+  /** Minutes of the window the PATHS were mined from when sliced to the
+   *  scan budget (counts are then scaled to the whole window); absent = all. */
   sliceMin?: number;
+  /** The same for the screen timings, transitions and friction, which are
+   *  sized on their own budget (0.17.55); absent = all. */
+  detailSliceMin?: number;
   /** The mining failed — not "no paths". Never memoised. */
   failed?: boolean;
 }
@@ -69,35 +77,56 @@ export function useJourneys(
                 runDql<Record<string, unknown>>(qTransitions(tf, session, appId), 200),
                 runDql<Record<string, unknown>>(qFriction(tf, session, appId), 30),
               ]), tf, share: 1 }
-          : await runSized(tf, [
-              { build: (t) => qViews(t, session, appId), max: 200 },
-              { build: (t) => qSequences(t, session, appId), max: 1000 },
-              { build: (t) => qTransitions(t, session, appId), max: 200 },
-              { build: (t) => qFriction(t, session, appId), max: 30 },
-            ]);
+          : await (async () => {
+              /* EACH READ ON ITS OWN BUDGET (0.17.55). The paths read only
+                 navigation and view_summary — measured on the dev tenant,
+                 36 MB of an hour against ~110 MB for the other three — but
+                 the four were sized together, so the paths were cut to the
+                 window's last minutes by their expensive siblings. On a large
+                 application that made every journey a fragment of a session,
+                 and nearly every session "still in session". Sized apart,
+                 the paths can read the whole window and stay whole; the
+                 timings and friction take what is left. Same ceiling: the
+                 two budgets add up to the one they replace. */
+              const [paths, detail] = await Promise.all([
+                runSized(tf, [{ build: (t) => qSequences(t, session, appId), max: 1000 }],
+                  JOURNEY_PATHS_BUDGET_GIB),
+                runSized(tf, [
+                  { build: (t) => qViews(t, session, appId), max: 200 },
+                  { build: (t) => qTransitions(t, session, appId), max: 200 },
+                  { build: (t) => qFriction(t, session, appId), max: 30 },
+                ], OPTIONAL_SCAN_BUDGET_GIB - JOURNEY_PATHS_BUDGET_GIB),
+              ]);
+              return { rows: [detail.rows[0], paths.rows[0], detail.rows[1], detail.rows[2]],
+                tf: paths.tf, share: paths.share, detailTf: detail.tf, detailShare: detail.share,
+                truncated: !!(paths.truncated || detail.truncated) };
+            })();
         const [views, sequences, transitions, friction] = sized.rows;
         const slice = sized.share < 1 ? { tf: sized.tf, share: sized.share } : null;
         const k = 1 / sized.share;
+        const dShare = "detailShare" in sized ? sized.detailShare : sized.share;
+        const dk = 1 / dShare;
         const res: JourneysData = {
           views: views.map((r) => ({
             appId: String(r.appId ?? ""), view: String(r.view ?? ""),
-            views: Math.round(num(r.views) * k), sessions: Math.round(num(r.sessions) * k), p50: num(r.p50),
+            views: Math.round(num(r.views) * dk), sessions: Math.round(num(r.sessions) * dk), p50: num(r.p50),
           })),
           sequences: mergeJourneys(sequences.map((r) => (k === 1 ? r
-            : { ...r, sessions: Math.round(num(r.sessions) * k) }))),
+            : { ...r, sessions: Math.round(num(r.sessions) * k), live: Math.round(num(r.live) * k) }))),
           transitions: transitions.map((r) => ({
             appId: String(r.appId ?? ""), src: String(r.src ?? ""), dst: String(r.dst ?? ""),
-            sessions: Math.round(num(r.sessions) * k), actions: Math.round(num(r.actions) * k),
-            p50: num(r.p50), p90: num(r.p90), abandoned: Math.round(num(r.abandoned) * k),
-            timeouts: Math.round(num(r.timeouts) * k), slowInp: Math.round(num(r.slowInp) * k),
+            sessions: Math.round(num(r.sessions) * dk), actions: Math.round(num(r.actions) * dk),
+            p50: num(r.p50), p90: num(r.p90), abandoned: Math.round(num(r.abandoned) * dk),
+            timeouts: Math.round(num(r.timeouts) * dk), slowInp: Math.round(num(r.slowInp) * dk),
           })),
           friction: friction.map((r) => ({
             appId: String(r.appId ?? ""), view: String(r.view ?? ""),
             tag: (r.tag as string | null) ?? null, xpath: (r.xpath as string | null) ?? null,
-            actions: Math.round(num(r.actions) * k), abandoned: Math.round(num(r.abandoned) * k),
-            timeouts: Math.round(num(r.timeouts) * k), cls: num(r.cls),
+            actions: Math.round(num(r.actions) * dk), abandoned: Math.round(num(r.abandoned) * dk),
+            timeouts: Math.round(num(r.timeouts) * dk), cls: num(r.cls),
           })),
           ...(slice ? { sliceMin: slice.tf.minutes } : {}),
+          ...("detailTf" in sized && sized.detailShare < 1 ? { detailSliceMin: sized.detailTf.minutes } : {}),
         };
         // a read cut by the scan ceiling is shown once, never remembered as whole
         if (!("truncated" in sized && sized.truncated)) memo.set(key, res);

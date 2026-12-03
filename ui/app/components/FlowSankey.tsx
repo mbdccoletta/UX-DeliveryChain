@@ -4,7 +4,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { sliceFor, COHORT_BYTES_PER_SESSION, DONE, INFO_DIMS, INTENT, fmtMs, fmtN, normalizeView, outcomeTestFor,
   OUTCOME_WORDS, qNoTelemetry, qPathSessions, qCohortSessions, runDql, cohortPlan,
-  type OutcomeDefs, type Timeframe, runSized, memoSized, sampleRate, fmtK} from "../utils/dql";
+  type OutcomeDefs, type Timeframe, runSized, memoSized, sampleRate, fmtK, SESSION_IDLE_MIN} from "../utils/dql";
 
 // The poster's sized reads are remembered in utils/dql (memoSized).
 
@@ -614,16 +614,21 @@ function flowSummary(apps: AppRow[], seqs: SeqRow[], appId?: string | null) {
   const measured = journeyed.reduce((a, s) => a + s.sessions, 0);
   const done = deepest > 1 ? journeyed.filter((s) => s.journey.length >= deepest)
     .reduce((a, s) => a + s.sessions, 0) : 0;
-  // where the biggest group of unfinished sessions gave up
+  // where the biggest group of unfinished sessions gave up — a session still
+  // open (inside the platform's 30-minute idle rule) has not given up yet
   const byLast = new Map<string, number>();
+  let live = 0;
   for (const s of journeyed) {
     if (s.journey.length >= deepest && deepest > 1) continue;
+    live += s.live ?? 0;
+    const left = s.sessions - (s.live ?? 0);
+    if (left <= 0) continue;
     const last = s.journey[s.journey.length - 1];
-    byLast.set(last, (byLast.get(last) ?? 0) + s.sessions);
+    byLast.set(last, (byLast.get(last) ?? 0) + left);
   }
   const worst = [...byLast].sort((a, b) => b[1] - a[1])[0];
   return {
-    measured, done, outcomes: deepest > 1,
+    measured, done, outcomes: deepest > 1, live,
     pct: measured ? (done / measured) * 100 : 0,
     dropView: worst?.[0] ?? null,
     dropSessions: worst?.[1] ?? 0,
@@ -1364,7 +1369,9 @@ export function FlowSankey({
         return set;
       })();
       const inCohortOf = (r: Record<string, unknown>) =>
-        mode === "unconverted" ? Number(r.reached) === 0
+        // left unconverted = reached no goal AND no longer open: a session
+        // still inside the 30-minute idle rule may yet convert
+        mode === "unconverted" ? Number(r.reached) === 0 && Number(r.live) !== 1
         : noNav ? Number(r.views) === 0
         : pickIds ? pickIds.has(String(r.sid)) : true;
       /* HONEST SAMPLING. Both scans are capped (10k sessions, 2k paths);
@@ -1826,6 +1833,13 @@ export function FlowSankey({
                 {" · biggest loss at "}<b className="no">{sum.dropView}</b>
                 {", "}{fmtN(sum.dropSessions)} sessions
               </>
+            )}
+            {sum.outcomes && sum.live > 0 && sum.measured >= SAMPLE_MIN && (
+              <span title={`Unfinished sessions that acted in the last ${SESSION_IDLE_MIN} minutes. `
+                + "The platform keeps a session open until 30 minutes without activity, so these may "
+                + "still finish: they count in the share above, never as a loss."}>
+                {" · "}<b>{fmtN(sum.live)}</b> still in session
+              </span>
             )}
           </span>
         )}

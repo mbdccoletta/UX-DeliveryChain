@@ -56,6 +56,9 @@ export interface ViewRow {
  *  "android" — null on rows old enough to predate the mine carrying it. */
 export interface SeqRow {
   appId: string; journey: string[]; sessions: number; plat: string | null;
+  /** Of those sessions, how many are still open — they acted inside the
+   *  platform's 30-minute idle rule, so the journey may yet grow. */
+  live?: number;
 }
 export interface DeviceRow {
   appId: string;
@@ -199,8 +202,8 @@ export function mergeJourneys(rows: Array<Record<string, unknown>>): SeqRow[] {
     const plat = r.plat ? String(r.plat) : null;
     const key = appId + "\u0000" + (plat ?? "") + "\u0000" + journey.join("\u0001");
     const hit = byKey.get(key);
-    if (hit) hit.sessions += num(r.sessions);
-    else byKey.set(key, { appId, journey, sessions: num(r.sessions), plat });
+    if (hit) { hit.sessions += num(r.sessions); hit.live = (hit.live ?? 0) + num(r.live); }
+    else byKey.set(key, { appId, journey, sessions: num(r.sessions), plat, live: num(r.live) });
   }
   return [...byKey.values()].sort((a, b) => b.sessions - a.sessions);
 }
