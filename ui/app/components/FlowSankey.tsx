@@ -193,6 +193,7 @@ const OUTCOME: Record<string, { id: string; nm: string; tone: Tone; sub: string 
   "st-prod": { id: "o-browse", nm: "Left without starting", tone: "warn", sub: "no intent recorded" },
   "st-home": { id: "o-browse", nm: "Left without starting", tone: "warn", sub: "no intent recorded" },
   "st-none": { id: "o-blind", nm: "Invisible to the business", tone: "bad", sub: "instrumentation gap" },
+  "lv-open": { id: "o-open", nm: "Still in session", tone: "info", sub: "may still finish" },
 };
 
 /**
@@ -320,7 +321,10 @@ export function buildModel(apps: AppRow[], seqs: SeqRow[],
     const byStage = new Map<string, number>();
     for (const s of mine) {
       const id = stageIdOf(s.journey, outcomes, deepest);
-      byStage.set(id, (byStage.get(id) ?? 0) + s.sessions);
+      // an unfinished journey still in session has not stopped at its depth
+      const live = id === "st-order" ? 0 : Math.min(s.sessions, s.live ?? 0);
+      if (s.sessions - live > 0) byStage.set(id, (byStage.get(id) ?? 0) + s.sessions - live);
+      if (live > 0) byStage.set(LIVE_STAGE.id, (byStage.get(LIVE_STAGE.id) ?? 0) + live);
       covered += s.sessions;
     }
     // sessions with no discovered view at all
@@ -328,7 +332,7 @@ export function buildModel(apps: AppRow[], seqs: SeqRow[],
     if (orphan) byStage.set("st-none", (byStage.get("st-none") ?? 0) + orphan);
 
     for (const [stId, v] of byStage) {
-      const meta = stageMeta(stId, outcomes, deepest);
+      const meta = stId === LIVE_STAGE.id ? LIVE_STAGE : stageMeta(stId, outcomes, deepest);
       const cur = stageTot.get(stId) ?? { nm: meta.nm, tone: meta.tone, sub: meta.sub, v: 0 };
       stageTot.set(stId, { ...cur, v: cur.v + v });
       links.push({ s: "a-" + a.appId, t: stId, v, tone: meta.tone });
@@ -388,11 +392,23 @@ export function buildAppModel(app: AppRow, seqs: SeqRow[], fragments = 0,
   const outcomes = vocab?.outcomes ?? mine.some((s) => doneOf(s.journey));
   const deepest = vocab?.deepest ?? deepestOf(mine);
   const stageTot = new Map<string, { nm: string; tone: Tone; sub: string; v: number }>();
-  const addStage = (path: string[], v: number, from: string) => {
+  const addStage = (path: string[], v: number, from: string, liveN = 0) => {
     const st = stageOf(path, outcomes, deepest);
-    const cur = stageTot.get(st.id) ?? { nm: st.nm, tone: st.tone, sub: st.sub, v: 0 };
-    stageTot.set(st.id, { ...cur, v: cur.v + v });
-    links.push({ s: from, t: st.id, v, tone: st.tone });
+    /* An unfinished journey whose session is still open (the platform's
+       30-minute idle rule) has not stopped at its depth yet: that share goes
+       to a neutral "still in session" stage, never to a bounce or a
+       stopped-at depth. Finished journeys are finished whatever the clock. */
+    const live = st.id === "st-order" ? 0 : Math.min(v, liveN);
+    if (v - live > 0) {
+      const cur = stageTot.get(st.id) ?? { nm: st.nm, tone: st.tone, sub: st.sub, v: 0 };
+      stageTot.set(st.id, { ...cur, v: cur.v + v - live });
+      links.push({ s: from, t: st.id, v: v - live, tone: st.tone });
+    }
+    if (live > 0) {
+      const cur = stageTot.get(LIVE_STAGE.id) ?? { ...LIVE_STAGE, v: 0 };
+      stageTot.set(LIVE_STAGE.id, { ...cur, v: cur.v + live });
+      links.push({ s: from, t: LIVE_STAGE.id, v: live, tone: LIVE_STAGE.tone });
+    }
   };
 
   const MAX = ROUTE_MAX;
@@ -407,7 +423,7 @@ export function buildAppModel(app: AppRow, seqs: SeqRow[], fragments = 0,
       sub: `${pct100((s.sessions / total) * 100)} of sessions`,
       ab: s === worst });
     links.push({ s: "a-" + app.appId, t: id, v: s.sessions, tone: stageOf(s.journey, outcomes, deepest).tone });
-    addStage(s.journey, s.sessions, id);
+    addStage(s.journey, s.sessions, id, s.live ?? 0);
     covered += s.sessions;
   });
   /* THE TAIL, BY WHERE IT BEGINS. One anonymous band holding the majority of
@@ -437,7 +453,7 @@ export function buildAppModel(app: AppRow, seqs: SeqRow[], fragments = 0,
     }
     for (const s of rest) {
       const first = s.journey[0] ?? "";
-      if (drawnKeys.has(first)) addStage(s.journey, s.sessions, groupId(first));
+      if (drawnKeys.has(first)) addStage(s.journey, s.sessions, groupId(first), s.live ?? 0);
     }
     const leftovers = rest.filter((s) => !drawnKeys.has(s.journey[0] ?? ""));
     if (leftovers.length) {
@@ -447,7 +463,7 @@ export function buildAppModel(app: AppRow, seqs: SeqRow[], fragments = 0,
         sub: `from ${by.size - drawnKeys.size} more starting points`
           + ` \u00b7 ${pct100((v / total) * 100)} of sessions` });
       links.push({ s: "a-" + app.appId, t: "j-rest", v, tone: "info" });
-      for (const s of leftovers) addStage(s.journey, s.sessions, "j-rest");
+      for (const s of leftovers) addStage(s.journey, s.sessions, "j-rest", s.live ?? 0);
       covered += v;
     }
   }
@@ -468,6 +484,11 @@ export function buildAppModel(app: AppRow, seqs: SeqRow[], fragments = 0,
   }
   return { nodes, links, orphan: orphanOut };
 }
+
+/** Journeys whose session is still open — not a stage they stopped at. The
+ *  id is deliberately outside "st-": it is not a depth a pick can select. */
+const LIVE_STAGE: Stage = { id: "lv-open", nm: "Still in session", tone: "info",
+  sub: `acted in the last ${SESSION_IDLE_MIN} min` };
 
 const ORD = ["1st view", "2nd view", "3rd view", "4th view", "5th view", "6th view", "7th view"];
 const MAX_STEP = 6;
@@ -499,11 +520,20 @@ export function buildStepModel(app: AppRow, seqs: SeqRow[], trans: TransitionRow
       if (i + 1 < j.length) {
         bump(linkVol, `${here}>>${i + 1}|${j[i + 1]}`, s.sessions);
       } else {
-        // the session ends here: converted if the last view is a checkout
+        // the session ends here: converted if the last view is a checkout.
+        // A session still open (30-minute idle rule) has not left: its share
+        // goes to a neutral "still in session" node, never to an exit.
         const done = activeDone(j[i]);
+        const live = done ? 0 : Math.min(s.sessions, s.live ?? 0);
         const end = `${done ? "done" : "exit"}-${i + 1}`;
-        bump(endVol, end, s.sessions);
-        bump(linkVol, `${here}>>${end}`, s.sessions);
+        if (s.sessions - live > 0) {
+          bump(endVol, end, s.sessions - live);
+          bump(linkVol, `${here}>>${end}`, s.sessions - live);
+        }
+        if (live > 0) {
+          bump(endVol, `live-${i + 1}`, live);
+          bump(linkVol, `${here}>>live-${i + 1}`, live);
+        }
       }
     }
   }
@@ -525,9 +555,10 @@ export function buildStepModel(app: AppRow, seqs: SeqRow[], trans: TransitionRow
   for (const [key, v] of endVol) {
     const step = Number(key.split("-")[1]);
     const done = key.startsWith("done");
+    const live = key.startsWith("live");
     nodes.push({
-      id: key, c: step, v, tone: done ? "good" : "bad",
-      nm: done ? "✓ order completed" : "⊗ left the site",
+      id: key, c: step, v, tone: done ? "good" : live ? "info" : "bad",
+      nm: done ? "✓ order completed" : live ? "◷ still in session" : "⊗ left the site",
       sub: `${pctOf(v)} of sessions`,
     });
   }
