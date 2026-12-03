@@ -136,10 +136,13 @@ const PLAT_WORD: Record<string, string> = {
 const platWord = (p: string) => PLAT_WORD[p] ?? p;
 
 export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
-  routePicks, onClearRoutes, onGo, journeySliceMin }: {
+  routePicks, onClearRoutes, onGo, journeySliceMin, detailSliceMin }: {
   data: ChainData;
   /** Minutes the journeys (funnel, conversion) were mined from, when sliced. */
   journeySliceMin?: number;
+  /** Minutes the screen timings were read from, when sliced apart from the
+   *  paths (useJourneys, 0.17.55) — the slow-screen ranking rests on them. */
+  detailSliceMin?: number;
   /** The application this board reads — the header's own selector drives it,
    *  the same element every page uses. */
   scopeApp: string;
@@ -563,20 +566,35 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
     /* WHERE THEY LEFT, on every drop and not just the worst one — that is
      * the question the funnel exists to answer. A journey lost between two
      * rungs ended on its own last screen, which the mine carries. */
+    /* A JOURNEY STILL IN SESSION HAS NOT LEFT. The rungs count arrivals —
+     * everyone who reached a depth, open or closed — but the drop between two
+     * rungs is split: sessions that closed there LEFT, sessions still inside
+     * the platform's 30-minute idle rule are still in session and may yet go
+     * deeper. Places and the worst drop rank only those who left. */
+    const between = (dFrom: number, dTo: number) => {
+      let left = 0, live = 0;
+      for (const q of mine) {
+        if (q.journey.length < dFrom || q.journey.length >= dTo) continue;
+        const lv = Math.min(q.sessions, q.live ?? 0);
+        live += lv; left += q.sessions - lv;
+      }
+      return { left, live };
+    };
     const whereBetween = (dFrom: number, dTo: number) => {
       const at = new Map<string, number>();
       for (const q of mine) {
         if (q.journey.length < dFrom || q.journey.length >= dTo) continue;
         const v = q.journey[q.journey.length - 1];
-        if (v) at.set(v, (at.get(v) ?? 0) + q.sessions);
+        const left = q.sessions - Math.min(q.sessions, q.live ?? 0);
+        if (v && left > 0) at.set(v, (at.get(v) ?? 0) + left);
       }
       return [...at.entries()].sort((x, y) => y[1] - x[1]).slice(0, 2)
         .map(([v, n]) => ({ v, n }));
     };
-    // the worst drop, measured over the rows actually drawn
+    // the worst drop, measured over the rows actually drawn — in leavers
     let worst = 0, worstLost = -1;
     for (let i = 1; i < rows.length; i++) {
-      const lost = rows[i - 1].n - rows[i].n;
+      const lost = between(rows[i - 1].dTo, rows[i].dFrom).left;
       if (lost > worstLost) { worstLost = lost; worst = i; }
     }
     const where = rows.length > 1
@@ -590,7 +608,7 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
         shape: routeShape(q.journey),
         n: q.sessions, done: q.journey.length >= deep }));
     return { thin: false as const,
-      rows, whereBetween, total, worst, worstLost, where, top };
+      rows, between, whereBetween, total, worst, worstLost, where, top };
   }, [data.sequences, scopeApp, completeness.deepest]);
 
   /* While the figures are a preview, every card says so — the mark travels
@@ -703,7 +721,8 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
               {ladder.rows.map((x, i) => {
                 const share = x.n / ladder.total;
                 const prevRow = i > 0 ? ladder.rows[i - 1] : null;
-                const lost = prevRow ? prevRow.n - x.n : 0;
+                const drop = prevRow ? ladder.between(prevRow.dTo, x.dFrom) : { left: 0, live: 0 };
+                const lost = drop.left;
                 const last = i === ladder.rows.length - 1;
                 /* the screens the leavers stopped on, named on EVERY drop —
                    "271 leave here" without a place is half an answer */
@@ -723,10 +742,17 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
                   : `saw ${x.dFrom}–${x.dTo} screens`;
                 return (
                   <React.Fragment key={`${x.dFrom}-${x.dTo}`}>
-                    {i > 0 && lost > 0 && (
-                      <div className={i === ladder.worst ? "bc__fun-d bc__fun-d--worst" : "bc__fun-d"}>
-                        ↓ {fmtCount(lost)} leave here{gone.length
-                          ? <> — most on <b>{gone[0].v}</b></> : null}
+                    {i > 0 && (lost > 0 || drop.live > 0) && (
+                      <div className={i === ladder.worst && lost > 0 ? "bc__fun-d bc__fun-d--worst" : "bc__fun-d"}>
+                        {lost > 0 && <>↓ {fmtCount(lost)} leave here{gone.length
+                          ? <> — most on <b>{gone[0].v}</b></> : null}</>}
+                        {drop.live > 0 && (
+                          <span className="dim" title={`Sessions that acted in the last ${SESSION_IDLE_MIN} minutes `
+                            + "and have not gone deeper yet: the platform keeps them open, so they may still "
+                            + "continue. They are not counted as leaving."}>
+                            {lost > 0 ? " · " : ""}{fmtCount(drop.live)} still in session
+                          </span>
+                        )}
                       </div>
                     )}
                     <div className="bc__fun-r">
@@ -736,7 +762,7 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
                             : `screens ${x.dFrom}–${x.dTo}`} — most of them on ${x.views.join(", ")}`
                           : null,
                         x.absorbed > 0
-                          ? `${fmtCount(x.absorbed)} left between these screens — too few to`
+                          ? `${fmtCount(x.absorbed)} stopped between these screens — too few to`
                             + " draw as a step of its own, and counted in the drop below"
                           : null,
                       ].filter(Boolean).join(". ") || undefined}>
@@ -1024,14 +1050,16 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
               ladder && !ladder.thin ? "  The funnel, rung by rung:" : "",
               ...(ladder && !ladder.thin ? ladder.rows.map((x, i) => {
                 const prev = i > 0 ? ladder.rows[i - 1] : null;
-                const lost = prev ? prev.n - x.n : 0;
+                const drop = prev ? ladder.between(prev.dTo, x.dFrom) : { left: 0, live: 0 };
+                const lost = drop.left;
                 const where = prev && lost > 0 ? ladder.whereBetween(prev.dTo, x.dFrom) : [];
                 const name = i === 0 ? "arrived"
                   : x.views.length ? x.views.join(" -> ")
                   : `${x.dFrom} screens`;
                 return `    ${name}: ${fmtCount(x.n)}`
                   + (lost > 0 ? ` (${fmtCount(lost)} left before this`
-                    + (where.length ? `, most on ${where[0].v}` : "") + ")" : "");
+                    + (where.length ? `, most on ${where[0].v}` : "") + ")" : "")
+                  + (drop.live > 0 ? ` (${fmtCount(drop.live)} still in session before this — not left)` : "");
               }) : []),
               "",
               /* 0.17.44: what the board already shows but the questions could
@@ -1453,6 +1481,12 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
       {outliers.list.length > 0 && (
         <section className="bc__front" style={{ ["--fh" as string]: "var(--t-violet, var(--accent))" }}>
           <h2 className="bc__ftitle">What stands out as slow</h2>
+          {detailSliceMin ? (
+            <div className="j-slice" title={`To stay inside the app's scan budget, screen timings were read from `
+              + `the last ${detailSliceMin} settled minutes of the window; the ranking is those minutes'.`}>
+              {`timings · last ${detailSliceMin} min`}
+            </div>
+          ) : null}
           <div className="bc__out">
             {/* the columns, named: three bare values read as a mystery */}
             <div className="bc__out-r bc__out-r--hd" aria-hidden="true">

@@ -744,7 +744,7 @@ export function App() {
             <Boundary label="Report">
               <ReportView data={{ ...d, views: jd?.views ?? [], sequences: jd?.sequences ?? [],
                   transitions: jd?.transitions ?? [], friction: jd?.friction ?? [] }} scopeApp={current}
-                journeySliceMin={jd?.sliceMin}
+                journeySliceMin={jd?.sliceMin} detailSliceMin={jd?.detailSliceMin}
                 routePicks={state.rt ? state.rt.split("\t").filter(Boolean) : null}
                 onClearRoutes={() => set({ rt: null }, false)}
                 cov={state.cov ?? ""} onCov={(v) => set({ cov: v || null }, false)}

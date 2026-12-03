@@ -710,6 +710,30 @@ const COLLAPSE_IDS = `
 | fieldsAdd v = if(arraySize(_seg) > 3, concat("/", _seg[1], "/", _seg[2], "/*"), else: v)
 | fieldsRemove _seg, _n, _last`;
 
+/* WHO IS STILL IN SESSION, READ WHERE IT IS DECIDED (0.17.56). The paths
+   are mined from navigation and view_summary only, but a person who opened a
+   screen 40 minutes ago and clicked on it 5 minutes ago is still in session
+   — the platform counts any activity. Reading actions and interactions over
+   the whole window to learn that cost 1.5–2.2× the path read on the dev
+   tenant, and a time filter on them saves nothing (Grail reads the class for
+   the whole window). So the activity is read as its own leg over the last
+   30 minutes only, and only when the window ends inside them: the one stretch
+   where "still open" can be true. Its rows carry no screen, so they move
+   `open` and never the path. */
+const liveLeg = (tf: Timeframe, session?: string | null, rumAppId?: string | null) => {
+  const to = tf.to.trim();
+  const rel = /^now\(?\)?(?:\s*-\s*(\d+)\s*m)?$/i.exec(to);
+  const abs = /^"(.+)"$/.exec(to);
+  const endsLive = rel ? Number(rel[1] ?? 0) < SESSION_IDLE_MIN
+    : abs ? Date.parse(abs[1]) > Date.now() - SESSION_IDLE_MIN * 6e4 : false;
+  if (!endsLive) return "";
+  const from = tf.minutes > SESSION_IDLE_MIN ? `now()-${SESSION_IDLE_MIN}m` : tf.from;
+  return `
+| append [fetch user.events, from: ${from}, to: ${tf.to}${onlySession(session)}${scopeApp(rumAppId)}
+    | filter in(characteristics.classifier, {"user_action", "user_interaction"})
+    | fields start_time, dt.rum.application.id, dt.rum.session.id, dt.rum.agent.type]`;
+};
+
 export const qSequences = (tf: Timeframe, session?: string | null,
   rumAppId?: string | null) => `
 fetch user.events, from: ${tf.from}, to: ${tf.to}${onlySession(session)}${scopeApp(rumAppId)}
@@ -725,7 +749,7 @@ fetch user.events, from: ${tf.from}, to: ${tf.to}${onlySession(session)}${scopeA
 // Identifiers are collapsed HERE, before the aggregation, because the limit
 // below is applied after it: leaving one order UUID uncollapsed fragments a
 // 900-session journey into 900 rows of one, and the biggest journeys fall off
-// the end.${COLLAPSE_IDS}
+// the end.${COLLAPSE_IDS}${liveLeg(tf, session, rumAppId)}
 | sort start_time asc
 // PLATFORM RIDES ALONG. One RUM application id can carry two platforms —
 // measured on a live estate, a single banking application reported both
@@ -733,11 +757,13 @@ fetch user.events, from: ${tf.from}, to: ${tf.to}${onlySession(session)}${scopeA
 // journey shape, so they cannot share one completion depth. dt.rum.agent.type
 // is the platform's own answer ("javascript" | "ios" | "android"); a session
 // belongs to exactly one, so carrying it splits nothing that belonged together.
-| summarize path = collectArray(v), plat = takeAny(dt.rum.agent.type),
+// the live leg's rows carry no screen: they decide "open", never the path
+| summarize path = arrayRemoveNulls(collectArray(v)), plat = takeAny(dt.rum.agent.type),
     // still inside the platform's 30-minute idle rule (SESSION_IDLE_MIN):
     // its journey may yet grow, so a short one is not yet a lost one
     open = ${LIVE_SESSION},
     by: { appId = dt.rum.application.id, session = dt.rum.session.id }
+| filter arraySize(path) > 0
 | summarize sessions = count(), live = countIf(open), by: { appId, plat, journey = path }
 // 1000, not 200: the budget is shared by every application, and at 200 the
 // audit measured 866 vmware + 28 Astroshop sessions with full journeys
@@ -1309,11 +1335,13 @@ export const USER_HIT = `((characteristics.classifier == "error"
    "other" event said robot while the platform's own session record says
    real_user, which the filter now reads as the platform does. What leaves
    is the platform's "zombie" session (requests only, no navigation, no
-   interaction), which user.sessions never records either. user_interaction
+   interaction), which user.sessions never records either. app_start stays
+   (0.17.56) so a mobile launch with no first view recorded is still a
+   session, as the Overview's own census counts it. user_interaction
    stays because a session still on its last screen has not emitted that
    screen's view_summary yet: without it, a live conversion was missed. */
 export const SESSION_EVENTS = `| filter in(characteristics.classifier, {"navigation", "view_summary",
-    "page_summary", "user_action", "user_interaction", "error"})`;
+    "page_summary", "user_action", "user_interaction", "error", "app_start"})`;
 /* A SESSION STILL OPEN IS NOT A SESSION THAT LEFT (0.17.54). The platform
    closes a session after 30 minutes without activity and only then writes
    its user.sessions record; until then the person may still finish. Measured
