@@ -700,9 +700,17 @@ export function App() {
               {jd.sliceMin ? (
                 <div className="j-slice" title={`To stay inside the app's scan budget, the journeys were mined from `
                   + `the last ${jd.sliceMin} settled minutes of the window; counts are scaled to the whole window, `
-                  + `paths, rankings and shares are those minutes'.`}>
+                  + `paths, rankings and shares are those minutes'.`
+                  + (jd.detailSliceMin ? ` Screen timings and friction: the last ${jd.detailSliceMin} minutes.` : "")}>
                   {`sample · last ${jd.sliceMin} min`}
-                </div>) : null}
+                </div>
+              ) : jd.detailSliceMin ? (
+                <div className="j-slice" title={`The journeys were mined from the whole window. To stay inside the `
+                  + `app's scan budget, screen timings, transitions and friction were read from the last `
+                  + `${jd.detailSliceMin} settled minutes; their counts are scaled to the whole window.`}>
+                  {`timings · last ${jd.detailSliceMin} min`}
+                </div>
+              ) : null}
               {/* friction/onOpen retired with the audit: the prop was never
                   read and the hand-off callback had no consumer */}
               <Boundary label="Flow"><FlowSankey apps={d.apps} seqs={jd.sequences} appId={current || null}

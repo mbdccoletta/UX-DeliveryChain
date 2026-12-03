@@ -35,5 +35,8 @@
     "@types/react-dom": "^18.3.5",
     "dt-app": "^1.14.1",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "katex": "^0.18.11"
   }
 }

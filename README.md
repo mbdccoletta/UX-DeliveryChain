@@ -122,6 +122,16 @@ changes; check your own `BILLING_USAGE_EVENT` records rather than assuming eithe
   whole if it fits 25 GiB, or as its last settled minutes, counts scaled and marked "sample · last
   N min". Click-time breakdowns pick their sampling ratio the same way, inside 3 GiB, and refine
   it once the first read reports its real cost.
+- **Per-session reads take only the events they use.** Business Control, its forecast series
+  and the route portrait reduce each session to navigation, view, page summary, user action,
+  interaction and error events. Requests and the rest are left unread: on a test estate that cut
+  what these reads scan by about 3×, with identical figures. On a large estate the same budget
+  then covers about 3× more of the window. The journeys' paths are sized apart from the screen
+  timings, so they can read the whole window and stay whole sessions.
+- **A session still open is not a lost one.** The platform closes a session after 30 minutes
+  without activity. A session that acted inside that time and has not converted is shown as
+  "still in session", never as cut short or left unconverted. It stays in every count and in the
+  conversion rate.
 - **Small places are read exactly.** When a country's user actions fit in a few minutes (the
   metric store says which), those minutes are read whole instead of sampling the hour.
 - **No estate-wide fallback.** An application filter does not cut the bytes Grail reads, so no

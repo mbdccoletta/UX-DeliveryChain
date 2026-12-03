@@ -22,7 +22,7 @@ import { useDifficulty } from "../hooks/useDifficulty";
 import { useAppScope } from "../hooks/useAppScope";
 import { useRouteCohort, type CohortFacts } from "../hooks/useRouteCohort";
 import { deepestOf, routeCtxOf } from "./FlowSankey";
-import { fmtMs, fmtN, fmtPct, type OutcomeDefs } from "../utils/dql";
+import { fmtMs, fmtN, fmtPct, SESSION_IDLE_MIN, type OutcomeDefs } from "../utils/dql";
 import { useGeo } from "../hooks/useGeo";
 import { geoName, PLACE_WORD, placeJudge, placeRate } from "../utils/geoVerdict";
 import { exportImage } from "../utils/exportImage";
@@ -286,7 +286,14 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
       mine.filter((q) => q.journey.length >= d).reduce((a, q) => a + q.sessions, 0);
     const deepest = deepestOf(mine);
     const full = deepest > 1 ? reach(deepest) : 0;
-    return { deepest, total, full, share: total ? full / total : 0,
+    /* STILL IN SESSION IS NOT CUT SHORT. An unfinished journey whose session
+     * acted inside the platform's 30-minute idle rule may yet reach the
+     * depth: it stays in the total (the rate keeps the newest minutes) and
+     * is never counted as a journey cut short. */
+    const live = mine.filter((q) => !(deepest > 1 && q.journey.length >= deepest))
+      .reduce((a, q) => a + (q.live ?? 0), 0);
+    return { deepest, total, full, live, short: Math.max(0, total - full - live),
+      share: total ? full / total : 0,
       platform, otherPlats: otherPlats.map((o) => ({ plat: o.plat, n: o.n })) };
   }, [data.sequences, scopeApp]);
 
@@ -333,10 +340,12 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
     const mine = data.sequences.filter((q) =>
       (!scopeApp || q.appId === scopeApp) && q.journey.length > 0);
     if (!mine.length) return null;
+    // a journey ENDS where a closed session stopped — an open one is still there
     const byEnd = new Map<string, number>();
     for (const q of mine) {
       const end = q.journey[q.journey.length - 1];
-      if (end) byEnd.set(end, (byEnd.get(end) ?? 0) + q.sessions);
+      const left = q.sessions - (q.live ?? 0);
+      if (end && left > 0) byEnd.set(end, (byEnd.get(end) ?? 0) + left);
     }
     const top = [...byEnd.entries()].sort((a, b) => b[1] - a[1])[0];
     if (!top) return null;
@@ -795,7 +804,7 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
     </div>
   );
 
-  const Stat = ({ label, cur: cv, prev: pv, fmt, riseIsGood, tab, coh, caption, share,
+  const Stat = ({ label, cur: cv, prev: pv, fmt, riseIsGood, tab, coh, caption, captionHint, share,
     liveOnly, unmeasured, go }: {
     label: string; cur: number; prev: number; fmt: (v: number) => string;
     riseIsGood: boolean; tab: "home" | "flow" | "chain";
@@ -803,6 +812,8 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
     coh?: string;
     /** One line of meaning under the number — what this counts, in words. */
     caption?: string;
+    /** What the caption means, on hover — the screen keeps the number only. */
+    captionHint?: string;
     /** Share of the customer base (0..1): drawn as a thin proportion bar. */
     share?: number;
     /** A live-only fact (open problems): no honest previous value exists. */
@@ -866,7 +877,7 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
             </span>
           )}
         </div>
-        {caption && <span className="bc__stat-cap">{caption}</span>}
+        {caption && <span className="bc__stat-cap" title={captionHint}>{caption}</span>}
         {share !== undefined && Number.isFinite(share) && (
           <span className="bc__stat-bar" role="img"
             aria-label={`${pct(Math.max(0, Math.min(1, share)))} of customers`}>
@@ -992,6 +1003,9 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
               "DELIVER PERSONALISED JOURNEYS",
               `  Conversion: ${pct(completeness.share)} — ${fmtCount(completeness.full)} of`
                 + ` ${fmtCount(completeness.total)} mined journeys completed`,
+              `  Journeys cut short: ${fmtCount(completeness.short)}; still in session: ${fmtCount(completeness.live)}`
+                + ` (unfinished, but the session acted in the last ${SESSION_IDLE_MIN} minutes — the platform`
+                + " keeps it open, so it may still finish; never count these as lost)",
               `  A journey counts as complete when it reaches ${completeness.deepest} screens,`
                 + " the depth a tenth of this application's own traffic still reaches",
               "  (journeys are mined per window, so there is no previous window to compare)",
@@ -1279,12 +1293,18 @@ export function ReportView({ data, scopeApp, cov, onCov, outcomeDefs,
                   + "green ribbons, and the stage column names where they end",
                 run: () => onGo?.("flow", scopeApp) } : undefined} />
             <Stat label="journeys cut short"
-              cur={completeness.total - completeness.full}
-              prev={completeness.total - completeness.full}
+              cur={completeness.short}
+              prev={completeness.short}
               fmt={fmtCount} riseIsGood={false} tab="flow" liveOnly
-              caption="stopped before the depth the rest of the traffic reaches"
-              share={completeness.total
-                ? (completeness.total - completeness.full) / completeness.total : 0}
+              caption={completeness.live > 0
+                ? `${fmtCount(completeness.live)} still in session`
+                : "stopped before the depth the rest of the traffic reaches"}
+              captionHint={completeness.live > 0
+                ? `Stopped before the depth the rest of the traffic reaches. ${fmtCount(completeness.live)} `
+                  + `more unfinished journeys belong to sessions that acted in the last ${SESSION_IDLE_MIN} `
+                  + "minutes: the platform keeps those sessions open, so they may still finish and are not "
+                  + "counted here." : undefined}
+              share={completeness.total ? completeness.short / completeness.total : 0}
               coh="unconverted" />
             {/* "Opportunity on the table" was `(customers − converted) × rate
                 × ticket`. Once converted became a count of JOURNEYS and
